@@ -5646,6 +5646,62 @@ impl LspStore {
         }
     }
 
+    pub fn execute_command(
+        &self,
+        buffer: Entity<Buffer>,
+        server_id: LanguageServerId,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<serde_json::Value>>> {
+        if self.upstream_client().is_some() {
+            return Task::ready(Err(anyhow!(
+                "lsp execute_command is not supported over collab"
+            )));
+        }
+        if !self.mode.is_local() {
+            return Task::ready(Err(anyhow!(
+                "lsp execute_command requires a local project"
+            )));
+        }
+        let Some((lang_server, request_timeout)) = buffer.update(cx, |buffer, cx| {
+            let request_timeout = ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .get_request_timeout();
+            self.language_server_for_local_buffer(buffer, server_id, cx)
+                .map(|(_, server)| (server.clone(), request_timeout))
+        }) else {
+            return Task::ready(Ok(None));
+        };
+        let command_is_advertised = lang_server
+            .capabilities()
+            .execute_command_provider
+            .as_ref()
+            .is_some_and(|opts| opts.commands.iter().any(|c| c == &command));
+        if !command_is_advertised {
+            return Task::ready(Err(anyhow!(
+                "language server {} no longer advertises command {}",
+                lang_server.name(),
+                command
+            )));
+        }
+        cx.spawn(async move |_, _| {
+            let response = lang_server
+                .request::<lsp::request::ExecuteCommand>(
+                    lsp::ExecuteCommandParams {
+                        command,
+                        arguments,
+                        ..lsp::ExecuteCommandParams::default()
+                    },
+                    request_timeout,
+                )
+                .await
+                .into_response()
+                .context("workspace/executeCommand request")?;
+            Ok(response)
+        })
+    }
+
     pub fn apply_code_action_kind(
         &mut self,
         buffers: HashSet<Entity<Buffer>>,
